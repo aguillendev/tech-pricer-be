@@ -58,10 +58,10 @@ class ProductServiceTest {
 
         productService.importProducts(input);
 
-        verify(productRepository).deleteAll();
+        verify(productRepository).deleteAllInBatch();
         @SuppressWarnings("unchecked")
         ArgumentCaptor<List<Product>> captor = ArgumentCaptor.forClass(List.class);
-        verify(productRepository).saveAll(captor.capture());
+        verify(productRepository).bulkInsert(captor.capture());
 
         List<Product> savedProducts = captor.getValue();
         assertEquals(14, savedProducts.size());
@@ -173,10 +173,10 @@ class ProductServiceTest {
 
         productService.importProducts(input);
 
-        verify(productRepository).deleteAll();
+        verify(productRepository).deleteAllInBatch();
         @SuppressWarnings("unchecked")
         ArgumentCaptor<List<Product>> captor = ArgumentCaptor.forClass(List.class);
-        verify(productRepository).saveAll(captor.capture());
+        verify(productRepository).bulkInsert(captor.capture());
 
         List<Product> savedProducts = captor.getValue();
         assertEquals(2, savedProducts.size(), "Should have 2 variant products (no parent)");
@@ -201,10 +201,10 @@ class ProductServiceTest {
 
         productService.importProducts(input);
 
-        verify(productRepository).deleteAll();
+        verify(productRepository).deleteAllInBatch();
         @SuppressWarnings("unchecked")
         ArgumentCaptor<List<Product>> captor = ArgumentCaptor.forClass(List.class);
-        verify(productRepository).saveAll(captor.capture());
+        verify(productRepository).bulkInsert(captor.capture());
 
         List<Product> savedProducts = captor.getValue();
         assertEquals(2, savedProducts.size(), "Should have 2 plain-label variants");
@@ -226,10 +226,10 @@ class ProductServiceTest {
 
         productService.importProducts(input);
 
-        verify(productRepository).deleteAll();
+        verify(productRepository).deleteAllInBatch();
         @SuppressWarnings("unchecked")
         ArgumentCaptor<List<Product>> captor = ArgumentCaptor.forClass(List.class);
-        verify(productRepository).saveAll(captor.capture());
+        verify(productRepository).bulkInsert(captor.capture());
 
         List<Product> savedProducts = captor.getValue();
         assertEquals(2, savedProducts.size(), "Should have 2 inline variants");
@@ -251,7 +251,7 @@ class ProductServiceTest {
 
         @SuppressWarnings("unchecked")
         ArgumentCaptor<List<Product>> captor = ArgumentCaptor.forClass(List.class);
-        verify(productRepository).saveAll(captor.capture());
+        verify(productRepository).bulkInsert(captor.capture());
 
         Product p = captor.getValue().get(0);
         assertEquals("MOTOROLA G05 4/256 GB (S/CARG)", p.getName());
@@ -268,7 +268,7 @@ class ProductServiceTest {
 
         @SuppressWarnings("unchecked")
         ArgumentCaptor<List<Product>> captor = ArgumentCaptor.forClass(List.class);
-        verify(productRepository).saveAll(captor.capture());
+        verify(productRepository).bulkInsert(captor.capture());
 
         List<Product> saved = captor.getValue();
         assertEquals(1, saved.size());
@@ -287,7 +287,7 @@ class ProductServiceTest {
 
         @SuppressWarnings("unchecked")
         ArgumentCaptor<List<Product>> captor = ArgumentCaptor.forClass(List.class);
-        verify(productRepository).saveAll(captor.capture());
+        verify(productRepository).bulkInsert(captor.capture());
 
         List<Product> saved = captor.getValue();
         assertEquals(1, saved.size());

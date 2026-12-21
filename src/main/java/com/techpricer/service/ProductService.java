@@ -314,8 +314,8 @@ public class ProductService {
         }
 
         if (!products.isEmpty()) {
-            productRepository.deleteAll();
-            productRepository.saveAll(products);
+            productRepository.deleteAllInBatch();
+            productRepository.bulkInsert(products);
             log.info("Imported {} products", products.size());
         }
     }
