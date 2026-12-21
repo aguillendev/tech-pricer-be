@@ -315,4 +315,22 @@ class ProductServiceTest {
         // 100 * 1000 * 1.20 = 120000
         assertEquals(120000.0, result.get(0).getFinalPriceArs());
     }
+
+    @Test
+    void deleteProducts_ShouldDeleteInSingleBulkQuery() {
+        List<Long> ids = List.of(1L, 2L, 3L);
+
+        productService.deleteProducts(ids);
+
+        verify(productRepository).deleteByIds(ids);
+        verify(productRepository, never()).deleteAllById(any());
+    }
+
+    @Test
+    void deleteProducts_ShouldSkipWhenNullOrEmpty() {
+        productService.deleteProducts(null);
+        productService.deleteProducts(Collections.emptyList());
+
+        verify(productRepository, never()).deleteByIds(any());
+    }
 }

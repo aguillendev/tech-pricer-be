@@ -355,7 +355,10 @@ public class ProductService {
 
     @Transactional
     public void deleteProducts(List<Long> ids) {
-        productRepository.deleteAllById(ids);
+        if (ids == null || ids.isEmpty()) {
+            return;
+        }
+        productRepository.deleteByIds(ids);
     }
 
     /**
