@@ -23,6 +23,7 @@ public class ProductService {
     private final ProductRepository productRepository;
     private final GlobalConfigRepository configRepository;
     private final ProfitRuleService profitRuleService;
+    private final PriceListNormalizerService normalizerService;
     private final com.fasterxml.jackson.databind.ObjectMapper objectMapper;
 
     private GlobalConfig getConfig() {
@@ -32,13 +33,16 @@ public class ProductService {
         });
     }
 
-    // Pattern for Category: Starts with ►
-    private static final Pattern CATEGORY_PATTERN = Pattern.compile("^►\\s*(.*)");
+    // Pattern for Category: Starts with ► or ▶
+    private static final Pattern CATEGORY_PATTERN = Pattern.compile("^[►▶]\uFE0F?\\s*(.*)");
 
-    // Pattern for Product: Starts with ▪️ (o ▪), Name, - $ Price, optional note after
-    // price (e.g. *S/CARG*)
+    // Pattern for Product: Starts with ▪️ (o ▪), Name, optional separator (-/–/— or whitespace), $ Price, optional note
     private static final Pattern PRODUCT_PATTERN = Pattern
-            .compile("^▪\uFE0F?\\s*(?<name>.+?)\\s*[-–—]\\s*\\$\\s*(?<price>[\\d.,]+)(?:\\s+(?<note>.+))?$");
+            .compile("^▪\uFE0F?\\s*(?<name>.+?)(?:\\s*[-–—]\\s*|\\s+)\\$\\s*(?<price>[\\d.,]+)(?:\\s+(?<note>.+))?$");
+
+    private static final Pattern PRICE_HINT_PATTERN = Pattern.compile("\\$\\s*\\d");
+    private static final Pattern PERCENTAGE_PATTERN = Pattern.compile("\\b\\d{1,3}%");
+    private static final Pattern EMOJI_PATTERN = Pattern.compile("[\\p{So}\\p{Cs}\\uFE0F\\u200D]");
 
     /**
      * Parsea un string de precio admitiendo puntos o comas como separadores de miles
@@ -104,23 +108,60 @@ public class ProductService {
 
     @Transactional
     public void importProducts(String rawText) {
-        if (rawText == null || rawText.isEmpty()) {
+        if (rawText == null || rawText.isBlank()) {
             return;
         }
 
         // Handle JSON wrapper if present ({"data": "..."})
+        String unwrappedText = unwrapJsonDataIfPresent(rawText);
+        if (unwrappedText.isBlank()) {
+            return;
+        }
+
+        long localStartMs = System.currentTimeMillis();
+        LocalParseResult localResult = parseLocally(unwrappedText);
+        long localElapsedMs = System.currentTimeMillis() - localStartMs;
+
+        boolean needsLlmFallback = localResult.products().isEmpty() || localResult.unparsedProductLines() > 0;
+        if (needsLlmFallback && normalizerService.isConfigured()) {
+            log.info("[Import] Parser local produjo {} productos con {} líneas sin reconocer ({} ms); usando fallback LLM...",
+                    localResult.products().size(), localResult.unparsedProductLines(), localElapsedMs);
+            List<Product> normalized = normalizerService.normalize(unwrappedText);
+            if (!normalized.isEmpty()) {
+                productRepository.deleteAllInBatch();
+                productRepository.bulkInsert(normalized);
+                log.info("Imported {} products via LLM normalizer", normalized.size());
+            } else {
+                log.warn("LLM normalizer returned 0 products; existing catalog left untouched");
+            }
+            return;
+        }
+
+        if (!localResult.products().isEmpty()) {
+            productRepository.deleteAllInBatch();
+            productRepository.bulkInsert(localResult.products());
+            log.info("Imported {} products via local parser in {} ms (LLM skipped)",
+                    localResult.products().size(), localElapsedMs);
+        }
+    }
+
+    private String unwrapJsonDataIfPresent(String rawText) {
         if (rawText.trim().startsWith("{")) {
             try {
                 var jsonNode = objectMapper.readTree(rawText);
                 if (jsonNode.has("data")) {
-                    rawText = jsonNode.get("data").asText();
+                    return jsonNode.get("data").asText();
                 }
             } catch (java.io.IOException e) {
                 log.warn("Failed to parse rawText as JSON, treating as plain text", e);
             }
         }
+        return rawText;
+    }
 
+    private LocalParseResult parseLocally(String rawText) {
         List<Product> products = new ArrayList<>();
+        int unparsedProductLines = 0;
         String[] lines = rawText.split("\\r?\\n");
         String currentCategory = "";
         // Context for the last parsed ▪️ product — used to expand variant sub-lines.
@@ -130,7 +171,7 @@ public class ProductService {
         int lastProductIndex = -1;
 
         for (String line : lines) {
-            String trimmedLine = line.trim();
+            String trimmedLine = line.replace('\u00A0', ' ').trim();
             if (trimmedLine.isEmpty()) {
                 lastBaseName = null;
                 lastProductIndex = -1;
@@ -141,7 +182,7 @@ public class ProductService {
             // ── Category ──────────────────────────────────────────────────────────────
             Matcher categoryMatcher = CATEGORY_PATTERN.matcher(trimmedLine);
             if (categoryMatcher.find()) {
-                currentCategory = categoryMatcher.group(1).trim();
+                currentCategory = cleanFormattingAndEmojis(categoryMatcher.group(1));
                 lastBaseName = null;
                 lastProductIndex = -1;
                 lastProductNote = "";
@@ -150,11 +191,12 @@ public class ProductService {
 
             // ── Sub-variant line (follows a ▪️ line) ──────────────────────────────────
             if (lastBaseName != null) {
+                String cleanSubLine = stripWhatsAppFormatting(trimmedLine);
 
                 // Format A: each token has its own price  →  ORANGE ($1400) / BLUE ($1410)
-                if (trimmedLine.contains("(") && trimmedLine.contains(")")) {
+                if (cleanSubLine.contains("(") && cleanSubLine.contains(")")) {
                     List<Product> variants = new ArrayList<>();
-                    String[] segments = trimmedLine.split("\\s*/\\s*");
+                    String[] segments = cleanSubLine.split("\\s+/\\s+");
                     for (String segment : segments) {
                         Matcher vm = VARIANT_TOKEN_PATTERN.matcher(segment.trim());
                         if (vm.find()) {
@@ -182,17 +224,18 @@ public class ProductService {
                     }
                 }
 
-                // Format B: plain label(s), no prices  →  "BLUE / GREEN" or just "GRAY"
-                // Guard: must not look like a CSV line, contain digits, $ or special chars
-                // that would indicate it's something other than a label/colour list.
-                boolean looksLikePlainLabel = !trimmedLine.contains("$")
-                        && !trimmedLine.contains("(")
-                        && !trimmedLine.startsWith("►")
-                        && !trimmedLine.startsWith("▪")
-                        && !trimmedLine.matches(".*\\d.*")   // no digits → not a price/CSV
-                        && !trimmedLine.contains(",");       // no comma → not CSV
+                // Format B: plain label(s), no prices  →  "BLUE / GREEN", "GRAY", or "PINK 87% A / PINK 89% A"
+                String withoutPercentages = PERCENTAGE_PATTERN.matcher(cleanSubLine).replaceAll("");
+                boolean looksLikePlainLabel = !cleanSubLine.contains("$")
+                        && !cleanSubLine.contains("(")
+                        && !cleanSubLine.startsWith("►")
+                        && !cleanSubLine.startsWith("▶")
+                        && !cleanSubLine.startsWith("▪")
+                        && !cleanSubLine.startsWith("•")
+                        && !cleanSubLine.contains(",")
+                        && !withoutPercentages.matches(".*\\d.*");
                 if (looksLikePlainLabel) {
-                    String[] labels = trimmedLine.split("\\s*/\\s*");
+                    String[] labels = cleanSubLine.split("\\s+/\\s+");
                     List<Product> variants = new ArrayList<>();
                     for (String label : labels) {
                         String lbl = label.trim();
@@ -218,7 +261,8 @@ public class ProductService {
             }
 
             // ── Product line (▪️) ───────────────────────────────────────────────────
-            Matcher productMatcher = PRODUCT_PATTERN.matcher(trimmedLine);
+            String cleanProductLine = stripWhatsAppFormatting(trimmedLine);
+            Matcher productMatcher = PRODUCT_PATTERN.matcher(cleanProductLine);
             if (productMatcher.find()) {
                 try {
                     String name = productMatcher.group("name").trim();
@@ -227,20 +271,15 @@ public class ProductService {
                     Double price = parsePrice(productMatcher.group("price"));
 
                     // Build the note suffix, avoiding double-wrapping parentheses.
-                    // Raw note examples: "(S/CARG)", "*S/CARG*", "BLUE / GREEN", "a$ 1410"
                     String rawNote = productMatcher.group("note");
-                    String noteAppend = "";  // ready-to-append suffix, e.g. " (S/CARG)"
+                    String noteAppend = "";
 
                     if (rawNote != null && !rawNote.isBlank()) {
-                        // Strip: asterisks (formatting), emoji / symbol codepoints, variation selectors
-                        String stripped = rawNote.trim()
-                                .replaceAll("\\*", "")
-                                .replaceAll("[\\p{So}\\p{Cs}\\uFE0F\\u200D]", "")
-                                .trim();
+                        String stripped = cleanFormattingAndEmojis(rawNote);
 
                         // Format C: inline variants in the note  →  BLUE / GREEN
                         if (stripped.contains(" / ")) {
-                            String[] variantLabels = stripped.split("\\s*/\\s*");
+                            String[] variantLabels = stripped.split("\\s+/\\s+");
                             for (String vl : variantLabels) {
                                 String lbl = vl.trim();
                                 if (!lbl.isEmpty()) {
@@ -263,7 +302,7 @@ public class ProductService {
                             if (stripped.startsWith("(") && stripped.endsWith(")")) {
                                 noteAppend = " " + stripped;         // e.g. " (S/CARG)"
                             } else {
-                                noteAppend = " (" + stripped + ")";  // e.g. " (a$ 1410)"
+                                noteAppend = " (" + stripped + ")";  // e.g. " (ULTIMO)"
                             }
                         }
                     }
@@ -281,18 +320,27 @@ public class ProductService {
                     continue;
                 } catch (NumberFormatException e) {
                     log.warn("Could not parse price in line: {}", line);
+                    unparsedProductLines++;
                     lastBaseName = null;
                     lastProductIndex = -1;
                     lastProductNote = "";
+                    continue;
                 }
             } else {
                 lastBaseName = null;
                 lastProductIndex = -1;
                 lastProductNote = "";
+                if (trimmedLine.startsWith("▪") && trimmedLine.matches(".*\\d.*")) {
+                    unparsedProductLines++;
+                    continue;
+                }
             }
 
             // Fallback: CSV (Name, Price, Category)
-            if (trimmedLine.contains(",") && !trimmedLine.startsWith("►") && !trimmedLine.startsWith("▪️") && !trimmedLine.startsWith("▪")) {
+            if (trimmedLine.contains(",")
+                    && !trimmedLine.startsWith("►")
+                    && !trimmedLine.startsWith("▶")
+                    && !trimmedLine.startsWith("▪")) {
                 String[] parts = trimmedLine.split(",");
                 if (parts.length >= 2) {
                     try {
@@ -306,18 +354,41 @@ public class ProductService {
                                 .category(category)
                                 .build();
                         products.add(product);
+                        continue;
                     } catch (Exception e) {
                         log.debug("Line failed CSV parsing: {}", line);
                     }
                 }
             }
+
+            // Detect unrecognized lines that look like product prices to trigger LLM fallback
+            boolean isNoticeLine = trimmedLine.startsWith("•")
+                    || trimmedLine.startsWith("⚠")
+                    || trimmedLine.startsWith("⛔")
+                    || trimmedLine.startsWith("💲");
+            if (!isNoticeLine && PRICE_HINT_PATTERN.matcher(trimmedLine).find()) {
+                unparsedProductLines++;
+            }
         }
 
-        if (!products.isEmpty()) {
-            productRepository.deleteAllInBatch();
-            productRepository.bulkInsert(products);
-            log.info("Imported {} products", products.size());
+        return new LocalParseResult(products, unparsedProductLines);
+    }
+
+    private static String stripWhatsAppFormatting(String text) {
+        return text.replaceAll("[*~]", "").replaceAll("\\s{2,}", " ").trim();
+    }
+
+    private static String cleanFormattingAndEmojis(String text) {
+        if (text == null) {
+            return "";
         }
+        return EMOJI_PATTERN.matcher(text.replaceAll("[*~]", ""))
+                .replaceAll("")
+                .replaceAll("\\s{2,}", " ")
+                .trim();
+    }
+
+    private record LocalParseResult(List<Product> products, int unparsedProductLines) {
     }
 
     /**
