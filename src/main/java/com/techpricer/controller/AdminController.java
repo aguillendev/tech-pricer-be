@@ -7,6 +7,7 @@ import com.techpricer.model.ProfitRule;
 import com.techpricer.repository.GlobalConfigRepository;
 import com.techpricer.service.DolarService;
 import com.techpricer.service.DolarService.DollarRateUnavailableException;
+import com.techpricer.service.PriceListNormalizerService.NormalizationException;
 import com.techpricer.service.ProductService;
 import com.techpricer.service.ProfitRuleService;
 import lombok.RequiredArgsConstructor;
@@ -42,6 +43,10 @@ public class AdminController {
         } catch (DollarRateUnavailableException e) {
             return ResponseEntity
                     .status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(new ErrorMessageResponse(false, e.getMessage(), null));
+        } catch (NormalizationException e) {
+            return ResponseEntity
+                    .status(HttpStatus.BAD_GATEWAY)
                     .body(new ErrorMessageResponse(false, e.getMessage(), null));
         }
     }

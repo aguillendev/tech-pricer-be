@@ -32,6 +32,9 @@ class ProductServiceTest {
     private ProfitRuleService profitRuleService;
 
     @Mock
+    private PriceListNormalizerService normalizerService;
+
+    @Mock
     private ObjectMapper objectMapper;
 
     @InjectMocks
@@ -332,5 +335,125 @@ class ProductServiceTest {
         productService.deleteProducts(Collections.emptyList());
 
         verify(productRepository, never()).deleteByIds(any());
+    }
+
+    @Test
+    void importProducts_ShouldUseLlmNormalizerWhenConfigured() {
+        List<Product> normalized = List.of(
+                Product.builder().name("IPHONE 15 BLACK").originalPriceUsd(690.0).category("IPHONE").build(),
+                Product.builder().name("IPHONE 15 BLUE").originalPriceUsd(690.0).category("IPHONE").build());
+        when(normalizerService.isConfigured()).thenReturn(true);
+        when(normalizerService.normalize("raw input")).thenReturn(normalized);
+
+        productService.importProducts("raw input");
+
+        verify(normalizerService).normalize("raw input");
+        verify(productRepository).deleteAllInBatch();
+        verify(productRepository).bulkInsert(normalized);
+    }
+
+    @Test
+    void importProducts_ShouldSkipDbUpdateWhenLlmReturnsEmpty() {
+        when(normalizerService.isConfigured()).thenReturn(true);
+        when(normalizerService.normalize("raw empty")).thenReturn(Collections.emptyList());
+
+        productService.importProducts("raw empty");
+
+        verify(normalizerService).normalize("raw empty");
+        verify(productRepository, never()).deleteAllInBatch();
+        verify(productRepository, never()).bulkInsert(any());
+    }
+
+    @Test
+    void importProducts_ShouldParseWhatsAppFormattingOptionalDashTesterBatteryAndSkipLlm() {
+        String input = """
+                *BUEN DÍA TE DEJO LA LISTA DE HOY*
+                ⚠️ *HORARIO DE 10 A 13 HS*
+
+                ► *IPHONE NEW - GTIA OFICIAL 12 MESES*
+                ▪️IPHONE 15 128GB SIM/ESIM - *$690*
+                BLACK / BLUE
+
+                ▪️IPHONE 16 128GB SIM/ESIM - *$800 ULTIMO*
+                BLACK
+
+                ▪️IPHONE 18 PRO 1TB ESIM - *$2020* *LOC*
+                SILVER
+
+                ► *IPHONE TESTER (GRADO A) - GTIA 1 MES*
+                ▪️IPHONE 16 128GB TESTER - *$655*
+                PINK 87% A / PINK 89% A
+
+                ► *SAMSUNG TESTER - USADO COMO NUEVO OPEN BOX $ GARANTIA 1 MES*
+                ▪️SAMSUNG S25FE 5G 8/128GB (NEW/OPEN BOX) **$440**
+                BLACK
+
+                ▪️SAMSUNG A27 5G 8/256 (NEW/OPEN BOX) *$260*
+                BLACK
+
+                ► *XIAOMI - GTIA 3 MESES*
+                ▪️XIAOMI REDMI NOTE 17 5G 6/128GB - *$250*
+                BLACK / GREEN/AZULADO
+
+                ⚠️ *GARANTÍAS*
+                •EN TODOS LOS PRODUCTOS IMPORTADOS 3 MESES.
+                """;
+
+        lenient().when(normalizerService.isConfigured()).thenReturn(true);
+
+        productService.importProducts(input);
+
+        verify(normalizerService, never()).normalize(anyString());
+        verify(productRepository).deleteAllInBatch();
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<List<Product>> captor = ArgumentCaptor.forClass(List.class);
+        verify(productRepository).bulkInsert(captor.capture());
+
+        List<Product> saved = captor.getValue();
+        assertEquals(10, saved.size());
+
+        assertEquals("IPHONE NEW - GTIA OFICIAL 12 MESES", saved.get(0).getCategory());
+        assertEquals("IPHONE 15 128GB SIM/ESIM BLACK", saved.get(0).getName());
+        assertEquals(690.0, saved.get(0).getOriginalPriceUsd());
+        assertEquals("IPHONE 15 128GB SIM/ESIM BLUE", saved.get(1).getName());
+        assertEquals("IPHONE 16 128GB SIM/ESIM BLACK (ULTIMO)", saved.get(2).getName());
+        assertEquals(800.0, saved.get(2).getOriginalPriceUsd());
+        assertEquals("IPHONE 18 PRO 1TB ESIM SILVER (LOC)", saved.get(3).getName());
+        assertEquals(2020.0, saved.get(3).getOriginalPriceUsd());
+
+        assertEquals("IPHONE TESTER (GRADO A) - GTIA 1 MES", saved.get(4).getCategory());
+        assertEquals("IPHONE 16 128GB TESTER PINK 87% A", saved.get(4).getName());
+        assertEquals(655.0, saved.get(4).getOriginalPriceUsd());
+        assertEquals("IPHONE 16 128GB TESTER PINK 89% A", saved.get(5).getName());
+
+        assertEquals("SAMSUNG S25FE 5G 8/128GB (NEW/OPEN BOX) BLACK", saved.get(6).getName());
+        assertEquals(440.0, saved.get(6).getOriginalPriceUsd());
+        assertEquals("SAMSUNG A27 5G 8/256 (NEW/OPEN BOX) BLACK", saved.get(7).getName());
+        assertEquals(260.0, saved.get(7).getOriginalPriceUsd());
+
+        assertEquals("XIAOMI REDMI NOTE 17 5G 6/128GB BLACK", saved.get(8).getName());
+        assertEquals("XIAOMI REDMI NOTE 17 5G 6/128GB GREEN/AZULADO", saved.get(9).getName());
+        assertEquals(250.0, saved.get(9).getOriginalPriceUsd());
+    }
+
+    @Test
+    void importProducts_ShouldFallbackToLlmWhenUnparsedProductLinesExist() {
+        String input = """
+                ► IPHONE
+                ▪️IPHONE 15 - $690
+                ▪️IPHONE 19 PRO 256GB USD 1500
+                """;
+        List<Product> normalized = List.of(
+                Product.builder().name("IPHONE 15").originalPriceUsd(690.0).category("IPHONE").build(),
+                Product.builder().name("IPHONE 19 PRO 256GB").originalPriceUsd(1500.0).category("IPHONE").build());
+
+        when(normalizerService.isConfigured()).thenReturn(true);
+        when(normalizerService.normalize(input)).thenReturn(normalized);
+
+        productService.importProducts(input);
+
+        verify(normalizerService).normalize(input);
+        verify(productRepository).deleteAllInBatch();
+        verify(productRepository).bulkInsert(normalized);
     }
 }
